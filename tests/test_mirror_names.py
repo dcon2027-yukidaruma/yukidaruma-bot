@@ -224,11 +224,11 @@ class NameTests(unittest.TestCase):
         self.assertEqual([c[0] for c in self.discord.calls if c[0] in ('POST','PATCH','DELETE')][-2:],['DELETE','DELETE'])
 
     def test_requested_japanese_header_and_at_mention_have_literal_underscores(self):
-        self.slack.names[AUTHOR]='石澤悠真_長岡_ゆきだるま'
-        self.slack.names[MENTION]='asari-muse'
+        self.slack.names[AUTHOR]='テスト利用者_学校_チーム'
+        self.slack.names[MENTION]='sample-user'
         self.slack.names[OTHER]='名前_学校_チーム'
         self.enqueue('<@U00000004> text <@U00000005>');self.drain()
-        expected='[石澤悠真_長岡_ゆきだるま](https://example.slack.com/team/U00000003) · [Slack](https://app.slack.com/archives/C00000001/p1793091836135859)\n[@asari-muse](https://example.slack.com/team/U00000004) text [@名前_学校_チーム](https://example.slack.com/team/U00000005)'
+        expected='[テスト利用者_学校_チーム](https://example.slack.com/team/U00000003) · [Slack](https://app.slack.com/archives/C00000001/p1793091836135859)\n[@sample-user](https://example.slack.com/team/U00000004) text [@名前_学校_チーム](https://example.slack.com/team/U00000005)'
         payload=next(c[2] for c in self.discord.calls if c[2] and 'content' in c[2])
         self.assertEqual(json.loads(json.dumps(payload))['content'],expected)
         self.assertNotIn(chr(92),payload['content'])
