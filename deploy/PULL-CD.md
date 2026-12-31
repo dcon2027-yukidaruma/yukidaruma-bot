@@ -1,5 +1,9 @@
 # Container delivery without production credentials in Actions
 
+For a move from an installed public poller to a private repository, see [the private cutover guide](PRIVATE-CD.md). The public defaults below still apply when the local configuration has no `private_pushers` field. Installing an agent requires access to the VM. A push alone cannot replace the installed agent.
+
+## Public mode
+
 This is an inactive integration candidate. It does not install or enable its timer, protect a branch, set repository variables, merge a PR, change a network, or switch the running bot. Default execution is a read-only plan; `--apply` also requires a separately approved private `enabled=true` configuration.
 
 The existing SSH host-service job now requires both `DEPLOY_ENABLED=true` and `DEPLOY_TRANSPORT=ssh-host`. The alternative container path uses `DEPLOY_TRANSPORT=vm-pull`. They are mutually exclusive. In pull mode, Actions tests the commit and marks `container-delivery-ready` successful only for an enabled push to main. The approved VM poller then uses public HTTPS reads, with no GitHub token, SSH key, OAuth grant, OIDC permission, runner registration or production secret in Actions. Do not reuse a private runner from another service.

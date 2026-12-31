@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Opt-in VM pull delivery. No credentials, runner, network changes or self-update."""
+"""Opt-in VM pull delivery. Public or authenticated. No runner, network changes or self-update."""
 import argparse
+import base64
 from contextlib import contextmanager
 import dataclasses
 import hashlib
@@ -20,6 +21,8 @@ import uuid
 
 REPOSITORY = 'dcon2027-yukidaruma/yukidaruma-bot'
 REPOSITORY_ID = 1436489838
+OWNER_ID = 345392086
+WORKFLOW_BLOB = '26e35eee0084c61d2817ca941f79948248beeabb'
 WORKFLOW_ID = 398926208
 WORKFLOW_PATH = '.github/workflows/ci-cd.yml'
 JOB_NAMES = {'test', 'container-delivery-ready'}
@@ -49,6 +52,10 @@ class Hold(ValueError):
 def require(condition, reason):
     if not condition:
         raise Hold(reason)
+
+
+class FetchUnavailable(Hold):
+    """A transport failure before any live switch can be retried next tick."""
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -83,6 +90,43 @@ class PublicHTTP:
         return self.get('https://codeload.github.com/' + REPOSITORY + '/tar.gz/' + revision, 2 * 1024 * 1024)
 
 
+class PrivateHTTP:
+    """An explicitly configured, read-only repository credential. No fallback."""
+    def __init__(self, token_path):
+        private_path(token_path.parent, directory=True)
+        private_path(token_path)
+        fd = os.open(token_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb') as stream:
+            info = os.fstat(fd)
+            require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                    and stat.S_IMODE(info.st_mode) == 0o600 and info.st_nlink == 1
+                    and 0 < info.st_size <= 512, 'invalid_delivery_credential_file')
+            value = stream.read(513)
+        require(re.fullmatch(rb'github_pat_[A-Za-z0-9_]{20,500}\n?', value), 'invalid_delivery_credential')
+        self._token = value.rstrip(b'\n').decode('ascii')
+
+    def api(self, path):
+        # Construct the origin here, never from the returned API URLs.
+        require(path == '' or re.fullmatch(r'/[a-zA-Z0-9][a-zA-Z0-9_./?=&-]*', path)
+                and '..' not in path.split('/') and '//' not in path, 'unexpected_source_path')
+        require(not any(v for k, v in os.environ.items() if k.lower() in {'http_proxy', 'https_proxy', 'all_proxy'}),
+                'inherited_proxy_configuration_requires_operator_review')
+        request = urllib.request.Request('https://api.github.com/repos/' + REPOSITORY + path, method='GET',
+                                         headers={'User-Agent': 'SlackAutoMentionDelivery/2',
+                                                  'Accept': 'application/vnd.github+json',
+                                                  'X-GitHub-Api-Version': '2022-11-28'})
+        request.add_unredirected_header('Authorization', 'Bearer ' + self._token)
+        limit = 2 * 1024 * 1024
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect)
+            with opener.open(request, timeout=20) as response:
+                raw = response.read(limit + 1)
+        except Exception:
+            raise FetchUnavailable('authenticated_github_read_failed') from None
+        require(len(raw) <= limit, 'source_response_too_large')
+        return json.loads(raw)
+
+
 class GitHubGate:
     def __init__(self, http):
         self.http = http
@@ -103,6 +147,16 @@ class GitHubGate:
         comparison = self.http.api('/compare/' + current + '...' + revision)
         require(comparison.get('status') == 'ahead' and comparison.get('base_commit', {}).get('sha') == current,
                 'non_forward_main_update_held')
+        return self.verify_ci(revision)
+
+    def files(self, revision):
+        return application_files(self.http.archive(revision), revision)
+
+    def check_run(self, run):
+        # Public deployments rely on the protected main branch.
+        pass
+
+    def verify_ci(self, revision):
         query = urllib.parse.urlencode({'branch': 'main', 'event': 'push', 'head_sha': revision, 'per_page': 10})
         result = self.http.api('/actions/workflows/' + str(WORKFLOW_ID) + '/runs?' + query)
         runs = result.get('workflow_runs', [])
@@ -124,7 +178,71 @@ class GitHubGate:
             matches = [job for job in records if job.get('name') == name]
             require(len(matches) == 1 and matches[0].get('status') == 'completed'
                     and matches[0].get('conclusion') == 'success', 'required_delivery_job_not_successful')
+        self.check_run(run)
         return run['id']
+
+
+class PrivateGate(GitHubGate):
+    """Check a locally approved pusher and the reviewed workflow even on GitHub Free."""
+    def __init__(self, http, actor_ids, *, preview=False):
+        super().__init__(http)
+        require(isinstance(actor_ids, list) and actor_ids and all(type(i) is int and i > 0 for i in actor_ids),
+                'invalid_approved_pushers')
+        self.actors = frozenset(actor_ids)
+        self.preview = preview
+
+    def head(self):
+        repo = self.http.api('')
+        require(repo.get('id') == REPOSITORY_ID and repo.get('full_name') == REPOSITORY
+                and repo.get('owner', {}).get('id') == OWNER_ID and repo.get('default_branch') == 'main'
+                and repo.get('private') is (not self.preview), 'repository_identity_or_visibility_changed')
+        branch = self.http.api('/branches/main')
+        require(branch.get('name') == 'main' and (not self.preview or branch.get('protected') is True),
+                'unexpected_main_or_unprotected_preview')
+        revision = branch.get('commit', {}).get('sha', '')
+        require(isinstance(revision, str) and SHA.fullmatch(revision), 'invalid_main_revision')
+        return revision
+
+    def sources(self, revision):
+        require(SHA.fullmatch(revision), 'invalid_revision')
+        tree = self.http.api('/git/trees/' + revision + '?recursive=1')
+        require(tree.get('truncated') is False and isinstance(tree.get('tree'), list), 'incomplete_source_tree')
+        entries = {}
+        for entry in tree['tree']:
+            path = entry.get('path')
+            if path in (*APPLICATION_FILES, WORKFLOW_PATH):
+                require(path not in entries and entry.get('type') == 'blob'
+                        and entry.get('mode') in ('100644', '100755')
+                        and SHA.fullmatch(entry.get('sha', '')), 'unsafe_application_entry')
+                entries[path] = entry['sha']
+        require(entries.pop(WORKFLOW_PATH, None) == WORKFLOW_BLOB, 'workflow_change_requires_review')
+        require(set(entries) == set(APPLICATION_FILES), 'application_source_missing')
+        return entries
+
+    def check_run(self, run):
+        for key in ('actor', 'triggering_actor'):
+            actor = (run.get(key) or {}).get('id')
+            require(type(actor) is int and actor in self.actors, 'unapproved_push_or_rerun')
+        self.sources(run['head_sha'])
+
+    def files(self, revision):
+        files = {}
+        for path, sha in self.sources(revision).items():
+            blob = self.http.api('/git/blobs/' + sha)
+            require(blob.get('sha') == sha and blob.get('encoding') == 'base64'
+                    and type(blob.get('size')) is int and 0 < blob['size'] <= 1024 * 1024,
+                    'invalid_application_blob')
+            try:
+                data = base64.b64decode(blob['content'].replace('\n', ''), validate=True)
+                compile(data.decode('utf-8'), path, 'exec')
+            except Exception:
+                raise Hold('invalid_application_source') from None
+            # Git object identity, in addition to authenticated HTTPS and the pinned tree path.
+            git_blob = b'blob %d\0' % len(data) + data
+            require(len(data) == blob['size'] and hashlib.sha1(git_blob).hexdigest() == sha,
+                    'application_blob_mismatch')
+            files[path] = data
+        return files
 
 
 def application_files(raw, revision):
@@ -164,6 +282,7 @@ class Settings:
     enabled: bool
     python_base: str
     profile_sha256: str
+    private_pushers: list = dataclasses.field(default_factory=list)
 
     @property
     def root(self):
@@ -185,7 +304,12 @@ class Settings:
     def load(cls, path):
         private_path(path)
         data = json.loads(path.read_text())
-        require(set(data) == {'enabled', 'python_base', 'profile_sha256'} and type(data['enabled']) is bool, 'invalid_delivery_settings')
+        if 'private_pushers' in data:
+            ids = data['private_pushers']
+            require(isinstance(ids, list) and ids and all(type(i) is int and i > 0 for i in ids),
+                    'invalid_approved_pushers')
+        require(set(data) - {'private_pushers'} == {'enabled', 'python_base', 'profile_sha256'}
+                and type(data['enabled']) is bool, 'invalid_delivery_settings')
         require(isinstance(data['python_base'], str) and re.fullmatch(r'python@sha256:[a-f0-9]{64}', data['python_base'])
                 and isinstance(data['profile_sha256'], str) and re.fullmatch(r'[a-f0-9]{64}', data['profile_sha256']), 'invalid_delivery_pins')
         return cls(Path.home(), **data)
@@ -359,6 +483,7 @@ def stage(settings, revision, files):
 
 def deliver(settings, gate, runtime, http, *, apply=False, lock=delivery_lock, staging=stage):
     require(not apply or settings.enabled, 'apply_not_enabled')
+    require(not apply or not getattr(gate, 'preview', False), 'preview_cannot_deploy')
     if not apply:
         revision = gate.head()
         current = runtime.snapshot()
@@ -380,11 +505,11 @@ def deliver(settings, gate, runtime, http, *, apply=False, lock=delivery_lock, s
         run_id = gate.verify(revision, current['revision'])
         switched = False
         try:
-            directory = staging(settings, revision, application_files(http.archive(revision), revision))
+            directory = staging(settings, revision, gate.files(revision))
             original_configuration = runtime.profile_check()
             dependencies = runtime.dependencies()
             image = runtime.build(directory, revision)
-            gate.verify(revision, current['revision'])
+            require(gate.verify(revision, current['revision']) == run_id, 'ci_run_changed_during_build')
             require(runtime.snapshot() == current, 'current_bot_changed_during_build')
             require(runtime.profile_check() == original_configuration, 'runtime_configuration_changed_during_build')
             require(runtime.dependencies() == dependencies, 'existing_minutes_changed_during_build')
@@ -397,7 +522,9 @@ def deliver(settings, gate, runtime, http, *, apply=False, lock=delivery_lock, s
             write_metadata(settings.root / 'receipt.json', {'revision': revision, 'image': image, 'previous_revision': current['revision'], 'previous_image': current['image'], 'ci_run_id': run_id})
             intent.unlink()
             return {'status': 'deployed', 'revision': revision, 'ci_run_id': run_id, 'changed': True}
-        except Exception:
+        except Exception as error:
+            if not switched and isinstance(error, FetchUnavailable):
+                raise
             rollback = 'not_needed'
             if switched:
                 try:
@@ -416,20 +543,62 @@ def deliver(settings, gate, runtime, http, *, apply=False, lock=delivery_lock, s
             raise Hold('delivery_failed_quarantined_' + rollback) from None
 
 
+def preflight(settings, gate, runtime):
+    """Fetch and validate even if main is already running. No staging, build or switch."""
+    with delivery_lock(settings):
+        intent = settings.root / 'intent.json'
+        require(not intent.exists() and not intent.is_symlink(), 'incomplete_delivery_requires_reconciliation')
+        revision = gate.head()
+        current = runtime.snapshot()
+        dependencies = runtime.dependencies()
+        failed = settings.root / 'failed.json'
+        if failed.exists() or failed.is_symlink():
+            private_path(failed)
+            require(json.loads(failed.read_text()).get('revision') != revision, 'failed_revision_quarantined')
+        if current['revision'] == revision:
+            run_id = gate.verify_ci(revision)
+        else:
+            run_id = gate.verify(revision, current['revision'])
+        files = gate.files(revision)
+        require(gate.head() == revision and gate.verify_ci(revision) == run_id,
+                'source_changed_during_preflight')
+        require(runtime.snapshot() == current and runtime.dependencies() == dependencies, 'runtime_changed_during_preflight')
+        return {'status': 'public_preview_ok' if gate.preview else 'private_preflight_ok',
+                'revision': revision, 'running': current['revision'], 'ci_run_id': run_id,
+                'files_checked': len(files), 'changed': False}
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument('--config', type=Path, default=Path.home() / '.config/slack-auto-mention/cd.json')
-    parser.add_argument('--apply', action='store_true', help='requires separately approved enabled configuration and user timer')
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument('--preview-public', action='store_true', help='check authenticated reads on protected public main')
+    action.add_argument('--check-private', action='store_true', help='check authenticated reads after making the repository private')
+    action.add_argument('--apply', action='store_true', help='requires separately approved enabled configuration and user timer')
     args = parser.parse_args(argv)
     try:
         require(os.name == 'posix' and hasattr(os, 'getuid'), 'linux_vm_required')
         settings = Settings.load(args.config)
-        http = PublicHTTP()
-        result = deliver(settings, GitHubGate(http), DockerRuntime(settings), http, apply=args.apply)
+        checking = args.preview_public or args.check_private
+        require(not checking or settings.private_pushers, 'private_delivery_not_configured')
+        if settings.private_pushers:
+            http = PrivateHTTP(settings.home / '.config/slack-auto-mention/delivery-token')
+            gate = PrivateGate(http, settings.private_pushers, preview=args.preview_public)
+        else:
+            http = PublicHTTP()
+            gate = GitHubGate(http)
+        runtime = DockerRuntime(settings)
+        if checking:
+            result = preflight(settings, gate, runtime)
+        else:
+            result = deliver(settings, gate, runtime, http, apply=args.apply)
         print(json.dumps(result, sort_keys=True))
         return 0
+    except FetchUnavailable as error:
+        print(json.dumps({'status': 'read_unavailable', 'reason': str(error)}))
+        return 2
     except Hold as error:
-        print(json.dumps({'status': 'held_no_automatic_retry_of_failed_revision', 'reason': str(error)}))
+        print(json.dumps({'status': 'held', 'reason': str(error)}))
         return 2
     except Exception:
         print(json.dumps({'status': 'held', 'reason': 'unexpected_failure_details_suppressed'}))
